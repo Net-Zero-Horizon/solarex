@@ -19,12 +19,13 @@ DEFAULT_LULC_SCORES: dict[int, float] = {
     100: 0.1,  # Moss and lichen
 }
 
-# Floating solar overrides
+# Floating solar: water only
 FLOATING_LULC_OVERRIDES: dict[int, float] = {
-    80: 0.8,   # Water -> suitable for floating PV
-    10: 0.0,   # Tree cover -> exclude
-    50: 0.0,   # Built-up -> exclude
+    **dict.fromkeys(DEFAULT_LULC_SCORES, 0.0), 80: 0.8,
 }
+
+# MW of plant per km^2 of suitable land or water. Ground: the value of PyPSA-Eur
+CAPACITY_DENSITY: dict[str, float] = {"ground": 5.1, "floating": 30.0}
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,8 @@ class SolarConfig:
     module_capacity_kw: float = 0.4   # kW per module for capacity estimation
     data_source: str = "open_meteo"   # solarex.data.sources.SOURCES
     parallel_workers: int = 0         # 0 = auto (cpu_count)
+    # MW per km^2 of suitable land (floating: water); None = CAPACITY_DENSITY
+    capacity_density: float | None = None
 
     @property
     def panel(self) -> dict:
@@ -112,6 +115,12 @@ class SolarConfig:
             "gamma_pmax": self.module_gamma_pmax,
             "t_noct": self.module_t_noct,
         }
+
+    @property
+    def effective_capacity_density(self) -> float:
+        if self.capacity_density is None:
+            return CAPACITY_DENSITY[self.installation]
+        return self.capacity_density
 
     @property
     def effective_workers(self) -> int:

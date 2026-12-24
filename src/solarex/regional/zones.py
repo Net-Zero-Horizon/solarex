@@ -6,7 +6,6 @@ Uses DBSCAN clustering + hull + buffer algorithm.
 from __future__ import annotations
 
 import logging
-import math
 
 import numpy as np
 
@@ -20,13 +19,16 @@ def generate_development_zones(
     buffer_km: float,
     grid_resolution_deg: float = 0.25,
     installation_type: str = "ground",
+    capacity_density: float | None = None,
 ):
     """Cluster feasible solar PV sites into development zone polygons.
 
     Parameters
     ----------
     results_gdf : GeoDataFrame
-        Per-cell results with ``capacity_factor``, ``mcda_score`` columns.
+        Per-cell results with ``capacity_factor`` and ``mcda_score`` columns,
+        and ``suitable_share``: the share (0-1) of the cell where a plant can
+        be built. Without that column, all of it.
     min_cf : float
         Minimum capacity factor to include.
     min_mcda_score : float
@@ -37,25 +39,37 @@ def generate_development_zones(
         Grid resolution in degrees for DBSCAN eps.
     installation_type : str
         "ground" or "floating".
+    capacity_density : float or None
+        MW per km^2 of suitable land (floating: of water). None: the value of
+        the installation in :data:`solarex.config.CAPACITY_DENSITY`.
 
     Returns
     -------
     GeoDataFrame
-        Zone polygons with zone_id, area_km2, num_sites, avg_cf,
-        avg_mcda, total_capacity_mw columns.
+        Zone polygons with zone_id, area_km2, suitable_km2, num_sites, avg_cf,
+        avg_mcda and total_capacity_mw = suitable_km2 x capacity_density.
     """
     import geopandas as gpd
-    from shapely.geometry import MultiPoint
+    from shapely import MultiPoint, box
     from sklearn.cluster import DBSCAN
 
+    from ..config import CAPACITY_DENSITY
+
+    if capacity_density is None:
+        capacity_density = CAPACITY_DENSITY[installation_type]
+
     _EMPTY_COLS = [
-        "zone_id", "geometry", "area_km2", "num_sites",
+        "zone_id", "geometry", "area_km2", "suitable_km2", "num_sites",
         "avg_cf", "avg_mcda", "total_capacity_mw",
     ]
 
+    share = np.ones(len(results_gdf))
+    if "suitable_share" in results_gdf.columns:
+        share = results_gdf["suitable_share"].to_numpy()
     feasible = results_gdf[
         (results_gdf["capacity_factor"] >= min_cf)
         & (results_gdf["mcda_score"] >= min_mcda_score)
+        & (share > 0)
     ].copy()
 
     if feasible.empty:
@@ -78,30 +92,17 @@ def generate_development_zones(
     feasible_utm = feasible_utm.copy()
     feasible_utm["cluster"] = clustering.labels_
 
-    # 2. Land/water mask
-    clip_mask = None
-    if installation_type == "floating":
-        half_cell_m = grid_resolution_deg * 111_320.0 / 2.0
-        all_utm = results_gdf.to_crs(utm_crs)
-        clip_mask = all_utm.geometry.buffer(
-            half_cell_m, cap_style="square",
-        ).union_all()
-    else:
-        if "lulc_score" in results_gdf.columns:
-            land_cells = results_gdf[results_gdf["lulc_score"] > 0]
-        else:
-            land_cells = results_gdf
-        if not land_cells.empty:
-            half_cell_m = grid_resolution_deg * 111_320.0 / 2.0
-            land_utm = land_cells.to_crs(utm_crs)
-            clip_mask = land_utm.geometry.buffer(
-                half_cell_m, cap_style="square",
-            ).union_all()
+    # 2. Suitable cells: a zone has no other land, and its capacity counts their
+    # suitable share
+    half = grid_resolution_deg / 2.0
+    x, y = results_gdf.geometry.x.to_numpy(), results_gdf.geometry.y.to_numpy()
+    cells = gpd.GeoDataFrame(
+        {"share": share}, geometry=box(x - half, y - half, x + half, y + half), crs="EPSG:4326")
+    cells = cells[cells["share"] > 0].to_crs(utm_crs)
+    clip_mask = cells.union_all()
 
-    # 3. Build polygon per cluster
     buffer_m = buffer_km * 1000.0
     zones: list[dict] = []
-    capacity_density_mw_km2 = 30.0  # ~30 MW/km2 for utility-scale solar
 
     for cluster_id in sorted(feasible_utm["cluster"].unique()):
         if cluster_id == -1:
@@ -128,20 +129,20 @@ def generate_development_zones(
         if zone_geom.is_empty:
             continue
 
-        if clip_mask is not None:
-            zone_geom = zone_geom.intersection(clip_mask)
-            if zone_geom.is_empty:
-                continue
+        zone_geom = zone_geom.intersection(clip_mask)
+        if zone_geom.is_empty:
+            continue
+        suitable_km2 = float((cells.intersection(zone_geom).area * cells["share"]).sum() / 1e6)
 
-        area_km2 = zone_geom.area / 1e6
         zones.append({
             "zone_id": f"solar_pv_zone_{cluster_id}",
             "geometry": zone_geom,
-            "area_km2": area_km2,
+            "area_km2": zone_geom.area / 1e6,
+            "suitable_km2": suitable_km2,
             "num_sites": n,
             "avg_cf": float(members["capacity_factor"].mean()),
             "avg_mcda": float(members["mcda_score"].mean()),
-            "total_capacity_mw": area_km2 * capacity_density_mw_km2,
+            "total_capacity_mw": suitable_km2 * capacity_density,
         })
 
     if not zones:

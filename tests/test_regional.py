@@ -31,8 +31,8 @@ def world(monkeypatch):
     monkeypatch.setattr(solarex.data.sources, "fetch_solar", _weather)
     monkeypatch.setattr(solarex.data.terrain, "fetch_terrain",
                         lambda pts, *a: ([10.0] * len(pts), [2.0] * len(pts)))
-    monkeypatch.setattr(solarex.data.lulc, "fetch_lulc",
-                        lambda pts, *a, scores: [0.9] * len(pts))
+    monkeypatch.setattr(solarex.data.lulc, "fetch_land_cover",
+                        lambda pts, *a, **k: ([0.9] * len(pts), [0.4] * len(pts)))
 
 
 def test_each_cell_has_the_panel_and_its_row(world):
@@ -90,3 +90,36 @@ def test_copernicus_is_asked_once_for_the_domain(world, monkeypatch):
 def test_an_unknown_source_is_an_error(world):
     with pytest.raises(ValueError, match="source"):
         SolarPVAnalyzer(BOUNDS, SolarConfig(data_source="merra")).run()
+
+
+def _run(**k):
+    return SolarPVAnalyzer(BOUNDS, SolarConfig(year=2023, grid_resolution=0.5, **k)).run()
+
+
+@pytest.mark.parametrize("installation, density", [("ground", 5.1), ("floating", 30.0)])
+def test_the_capacity_is_the_suitable_area_by_the_density(world, installation, density):
+    """All of a zone used to be covered by panels, towns and sea included."""
+    pytest.importorskip("sklearn")
+    from solarex.regional.zones import generate_development_zones
+
+    summary = _run(installation=installation, min_capacity_factor=0.0)
+    table = summary.results_gdf
+    cell = (0.5 * 111.32) ** 2 * np.cos(np.radians(table.lat))
+    assert summary.total_capacity_mw == pytest.approx(density * 0.4 * cell.sum())
+
+    def zones(table, **k):
+        return generate_development_zones(table, 0.0, 0.0, 5.0, grid_resolution_deg=0.5,
+                                          installation_type=installation, **k)
+
+    made = zones(table)
+    np.testing.assert_allclose(made.suitable_km2, 0.4 * made.area_km2)
+    np.testing.assert_allclose(made.total_capacity_mw, density * made.suitable_km2)
+    np.testing.assert_allclose(zones(table, capacity_density=7.0).total_capacity_mw,
+                               7.0 * made.suitable_km2)
+
+    # A cell without suitable land is no site, and a zone does not reach it
+    north = table.lat == table.lat.max()
+    south = zones(table.assign(suitable_share=np.where(north, 0.0, 1.0)))
+    assert south.num_sites.sum() == (~north).sum()
+    assert south.total_bounds[3] < 18.51
+    assert zones(table.assign(suitable_share=0.0)).empty

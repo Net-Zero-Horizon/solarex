@@ -14,14 +14,13 @@ Phases:
 from __future__ import annotations
 
 import logging
-import math
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable
 
 import numpy as np
 
-from ..config import FLOATING_LULC_OVERRIDES, MCDAConfig, SolarConfig
+from ..config import MCDAConfig, SolarConfig
 from ..results import HourlyIrradianceData, SolarAnalysisSummary
 
 logger = logging.getLogger(__name__)
@@ -155,21 +154,11 @@ class SolarPVAnalyzer:
 
         # -- Phase 3: LULC suitability --
         _progress(52, "Fetching LULC data...")
-        try:
-            from ..data.lulc import fetch_lulc
-            scores_map = dict(mcda.lulc_scores)
-            if cfg.installation == "floating":
-                scores_map.update(FLOATING_LULC_OVERRIDES)
-            lulc_scores = fetch_lulc(
-                grid_points, self.south, self.west, self.north, self.east,
-                scores=scores_map,
-            )
-        except Exception as exc:
-            logger.warning("LULC fetch failed: %s. Using defaults.", exc)
-            lulc_scores = [0.5] * len(grid_points)
-
-        for i, pt in enumerate(grid_points):
-            pt["lulc_score"] = lulc_scores[i]
+        from ..data.lulc import fetch_land_cover
+        for pt, score, share in zip(grid_points, *fetch_land_cover(
+                grid_points, cfg.grid_resolution, scores=mcda.lulc_scores,
+                installation=cfg.installation, max_workers=cfg.effective_workers)):
+            pt["lulc_score"], pt["suitable_share"] = score, share
 
         if self._cancelled:
             return self._empty_summary()
@@ -220,15 +209,10 @@ class SolarPVAnalyzer:
         mcda_vals = np.array([pt["mcda_score"] for pt in grid_points])
         feasible_mask = cf_vals >= cfg.min_capacity_factor
 
-        if feasible_mask.any():
-            cell_area_km2 = (
-                cfg.grid_resolution * 111.32
-                * cfg.grid_resolution * 111.32
-                * math.cos(math.radians((self.south + self.north) / 2))
-            )
-            total_cap = int(feasible_mask.sum()) * cell_area_km2 * 30.0  # MW
-        else:
-            total_cap = 0.0
+        cell_km2 = (cfg.grid_resolution * 111.32) ** 2 * np.cos(
+            np.radians([pt["lat"] for pt in grid_points]))
+        suitable_km2 = cell_km2 * [pt["suitable_share"] for pt in grid_points]
+        total_cap = float(suitable_km2[feasible_mask].sum() * cfg.effective_capacity_density)
 
         feasible_mcda = mcda_vals[feasible_mask] if feasible_mask.any() else mcda_vals
 
