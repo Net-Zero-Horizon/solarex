@@ -17,9 +17,9 @@ pip install solarex
 With optional dependencies:
 
 ```bash
-pip install solarex[era5]    # ERA5 via atlite
-pip install solarex[pvlib]   # CEC module database
-pip install solarex[all]     # Everything
+pip install solarex[regional]  # Results table and development zones
+pip install solarex[era5]      # ERA5 from Copernicus, through atlite
+pip install solarex[all]       # Everything
 ```
 
 ## Quick Start
@@ -46,6 +46,33 @@ print(f"Shading loss: {loss:.1%}")
 gain = compute_bifacial_gain(albedo=0.25, gcr=0.4, module_height=2.0, tilt=25)
 print(f"Bifacial gain: {gain:.1%}")
 ```
+
+Hourly profile of a panel:
+
+```python
+from solarex import compute_solar_hourly_cf
+
+# Tilt and azimuth default to the latitude; tracking="horizontal" for one axis
+cf = compute_solar_hourly_cf(23.1, -82.4, 2022, "era5", tilt=20, azimuth=180)
+```
+
+Every source uses the same panel: the horizontal radiation is split into its
+direct and diffuse parts (Erbs) and taken to the panel (Hay-Davies).
+
+## Weather sources
+
+| `data_source` | Data | Account |
+|---|---|---|
+| `open_meteo` | Open-Meteo's best match: ERA5 up to 2016, ECMWF IFS (9 km) from 2017 | no |
+| `era5` | ERA5 (0.25°), served by Open-Meteo | no |
+| `nasa_power` | NASA POWER (MERRA-2) | no |
+| `era5_atlite` | ERA5 from the Copernicus Climate Data Store, through atlite | yes |
+
+Use `era5` for several years that cross 2016 and 2017: with `open_meteo` the
+weather model changes between them. `era5_atlite` makes one request for the box
+that holds all the places (`solarex.data.era5.download_era5`) and keeps the file
+in `~/.cache/solarex/era5` (`SOLAREX_ERA5_DIR` changes it). Open-Meteo's free API is
+for non-commercial use, with limits per minute, hour and day.
 
 ## Modules
 

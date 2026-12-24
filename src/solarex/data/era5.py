@@ -1,121 +1,115 @@
-"""ERA5 solar irradiance data via atlite library.
+"""ERA5 from the Copernicus Climate Data Store (CDS), through atlite.
 
-Requires: pip install solarex[era5]
+Requires ``pip install solarex[era5]`` and a CDS account (``~/.cdsapirc``).
+
+A request to the CDS waits in a queue, and what it costs there is the number of
+hourly fields, not the area. :func:`download_era5` therefore makes one request
+for the box that holds all the places of a study, and keeps the file; the
+places are then read from it.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+import os
+import threading
+from collections.abc import Iterable, Sequence
+from pathlib import Path
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
+_STEP = 0.25  # ERA5's grid, degrees
+_FEATURES = ("influx", "temperature")
+_LOCK = threading.Lock()
 
-def compute_cf_atlite(
-    south: float,
-    west: float,
-    north: float,
-    east: float,
-    year: int,
-    module_efficiency: float = 0.20,
-    orientation: str = "latitude_optimal",
-    tilt: float = 0.0,
-    azimuth: float = 180.0,
-    tracking: str = "none",
-    on_progress: Any = None,
-) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray]:
-    """Download ERA5 data via atlite and compute mean PV capacity factors.
 
-    Parameters
-    ----------
-    south, west, north, east : float
-        Bounding box (WGS84).
-    year : int
-        Calendar year.
-    module_efficiency : float
-        Module STC efficiency.
-    orientation : str
-        "latitude_optimal" or "custom".
-    tilt, azimuth : float
-        Custom orientation angles (degrees).
-    tracking : str
-        "none", "horizontal", "vertical", "dual".
-    on_progress : callable or None
-        Callback ``(pct: int, msg: str)``.
+def era5_directory() -> Path:
+    """Where the downloads are kept: ``$SOLAREX_ERA5_DIR`` or
+    ``~/.cache/solarex/era5``."""
+    return Path(os.environ.get("SOLAREX_ERA5_DIR")
+                or Path.home() / ".cache" / "solarex" / "era5")
 
-    Returns
-    -------
-    tuple
-        (mean_cf_2d, ghi_annual_2d, lats_1d, lons_1d)
+
+def era5_cell(lat: float, lon: float) -> tuple[float, float]:
+    """``(lat, lon)`` of the ERA5 grid point nearest to a place."""
+    lon = (round(lon / _STEP) * _STEP + 180.0) % 360.0 - 180.0
+    return min(round(lat / _STEP) * _STEP, 90.0 - _STEP), lon
+
+
+def _two_cells(low: float, high: float, last: float) -> tuple[float, float]:
+    """The range with at least two grid points: atlite takes the step of a grid
+    from its first two."""
+    if low < high:
+        return low, high
+    return (low, high + _STEP) if high < last else (low - _STEP, high)
+
+
+def _find(box: Sequence[float], year: int, directory: Path) -> Path | None:
+    """A kept file of *year* that covers ``(south, west, north, east)``."""
+    for path in sorted(directory.glob(f"{year}_*.nc")):
+        try:
+            s, w, n, e = (float(v) for v in path.stem.split("_")[1:])
+        except ValueError:
+            continue
+        if s <= box[0] and w <= box[1] and n >= box[2] and e >= box[3]:
+            return path
+    return None
+
+
+def download_era5(
+    points: Iterable[tuple[float, float]], year: int,
+    directory: Path | str | None = None,
+) -> Path:
+    """The file with the ERA5 radiation and temperature of *year* for all the
+    ``(lat, lon)`` *points*: a kept one that covers them, or one new request
+    for the box that holds them. A download that was cut goes on where it was.
     """
     try:
         import atlite
-    except ImportError:
-        logger.error("atlite is not installed. Install with: pip install solarex[era5]")
-        return np.array([]), None, np.array([]), np.array([])
+    except ImportError as exc:
+        raise ImportError("ERA5 from Copernicus needs atlite: "
+                          "pip install solarex[era5]") from exc
 
-    import tempfile
-    from pathlib import Path
+    cells = [era5_cell(lat, lon) for lat, lon in points]
+    if not cells:
+        raise ValueError("no places to download ERA5 for")
+    lats, lons = zip(*cells)
+    box = (min(lats), min(lons), max(lats), max(lons))
+    directory = Path(directory) if directory is not None else era5_directory()
+    with _LOCK:
+        path = _find(box, year, directory)
+        if path is None:
+            south, north = _two_cells(box[0], box[2], 90.0 - _STEP)
+            west, east = _two_cells(box[1], box[3], 180.0 - _STEP)
+            box = (south, west, north, east)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / (f"{year}_" + "_".join(f"{v:.2f}" for v in box) + ".nc")
+            logger.info("ERA5 %d from Copernicus, %d x %d cells: the request may wait "
+                        "in its queue", year, round((north - south) / _STEP) + 1,
+                        round((east - west) / _STEP) + 1)
+        half = _STEP / 2
+        cutout = atlite.Cutout(
+            path=path, module="era5", time=str(year),
+            x=slice(box[1] - half, box[3] + half), y=slice(box[0] - half, box[2] + half))
+        cutout.prepare(features=list(_FEATURES))
+        cutout.data.close()
+    return path
 
-    tmpdir = Path(tempfile.mkdtemp(prefix="solarex_era5_"))
-    cutout_path = tmpdir / "solar_pv_cutout.nc"
 
-    if on_progress:
-        on_progress(5, "Downloading ERA5 irradiance data via CDS...")
+def fetch_era5_solar(
+    lat: float, lon: float, year: int, directory: Path | str | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """``(ghi, temperature, timestamps)`` of the ERA5 cell nearest to a place:
+    W/m2 (mean of the hour that ends at the stamp), degrees C, UTC."""
+    path = download_era5([(lat, lon)], year, directory)
+    import xarray as xr
 
-    cutout = atlite.Cutout(
-        path=cutout_path,
-        module="era5",
-        x=slice(west, east),
-        y=slice(south, north),
-        time=str(year),
-    )
-    cutout.prepare()
-
-    if on_progress:
-        on_progress(20, "Computing solar PV capacity factors...")
-
-    panel_config = {
-        "model": "huld",
-        "efficiency": module_efficiency,
-        "c_temp_amb": 1.0,
-        "c_temp_irrad": 0.035,
-        "r_tmod": 298.0,
-        "r_tamb": 293.0,
-        "r_irradiance": 1000.0,
-        "inverter_efficiency": 0.96,
-    }
-
-    if orientation == "latitude_optimal":
-        mid_lat = (south + north) / 2.0
-        orient = {
-            "slope": abs(mid_lat),
-            "azimuth": 180.0 if mid_lat >= 0 else 0.0,
-        }
-    else:
-        orient = {"slope": tilt, "azimuth": azimuth}
-
-    pv_kwargs: dict = {
-        "panel": panel_config,
-        "orientation": orient,
-        "capacity_factor_timeseries": True,
-    }
-    if tracking in ("horizontal", "vertical", "dual"):
-        pv_kwargs["tracking"] = tracking
-
-    cf_ts = cutout.pv(**pv_kwargs)
-
-    mean_cf = cf_ts.mean(dim="time").values
-    lats = cf_ts.coords["y"].values
-    lons = cf_ts.coords["x"].values
-
-    ghi_annual = None
-    try:
-        influx = cutout.data["influx_direct"] + cutout.data["influx_diffuse"]
-        ghi_annual = influx.sum(dim="time").values / 1000.0
-    except Exception:
-        logger.debug("Could not compute GHI from cutout")
-
-    return mean_cf, ghi_annual, lats, lons
+    y, x = era5_cell(lat, lon)
+    with _LOCK, xr.open_dataset(path) as data:
+        cell = data.sel(y=y, x=x, method="nearest")
+        ghi = (cell["influx_direct"] + cell["influx_diffuse"]).values.astype(float)
+        temperature = cell["temperature"].values.astype(float) - 273.15
+        stamps = cell.indexes["time"].strftime("%Y-%m-%dT%H:%M").tolist()
+    return ghi, temperature, stamps
