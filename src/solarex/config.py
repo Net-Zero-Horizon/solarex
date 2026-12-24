@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-
 # ESA WorldCover 2021 class codes -> default suitability scores for solar PV
 DEFAULT_LULC_SCORES: dict[int, float] = {
     10: 0.1,   # Tree cover (shading)
@@ -97,8 +96,22 @@ class SolarConfig:
     min_capacity_factor: float = 0.15
     zone_buffer_km: float = 5.0
     module_capacity_kw: float = 0.4   # kW per module for capacity estimation
-    data_source: str = "open_meteo"   # "open_meteo" | "nasa_power" | "era5_atlite"
+    data_source: str = "open_meteo"   # solarex.data.sources.SOURCES
     parallel_workers: int = 0         # 0 = auto (cpu_count)
+
+    @property
+    def panel(self) -> dict:
+        """The module and its orientation as :func:`solarex.core.panel.panel_cf`
+        takes them (tilt and azimuth None: the default of each place)."""
+        custom = self.orientation == "custom"
+        return {
+            "tilt": self.tilt if custom else None,
+            "azimuth": self.azimuth if custom else None,
+            "tracking": self.tracking,
+            "efficiency": self.module_efficiency,
+            "gamma_pmax": self.module_gamma_pmax,
+            "t_noct": self.module_t_noct,
+        }
 
     @property
     def effective_workers(self) -> int:

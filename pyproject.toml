@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solarex"
-version = "0.1.1"
+version = "0.2.0"
 description = "SolareX - Solar Resource eXchange: solar PV resource assessment, MCDA, and site analysis"
 readme = "README.md"
 license = {text = "MIT"}
@@ -40,6 +40,8 @@ dependencies = [
     "numpy>=1.22",
     "scipy>=1.8",
     "requests>=2.28",
+    "pandas>=1.5",
+    "pvlib>=0.10",
 ]
 
 [project.optional-dependencies]
@@ -48,9 +50,20 @@ era5 = [
     "xarray>=0.19",
     "dask>=2022.1",
 ]
-pvlib = ["pvlib>=0.10"]
+pvlib = []  # part of the core since 0.2.0
+regional = [
+    "geopandas>=0.14",
+    "shapely>=2.0",
+    "scikit-learn>=1.3",
+    "rasterio>=1.3",
+]
 viz = ["matplotlib>=3.4"]
 dev = [
+    "geopandas>=0.14",
+    "shapely>=2.0",
+    "scikit-learn>=1.3",
+    "xarray>=0.19",
+    "h5netcdf>=1.0",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "ruff>=0.1",
@@ -61,8 +74,11 @@ all = [
     "atlite>=0.2.10",
     "xarray>=0.19",
     "dask>=2022.1",
-    "pvlib>=0.10",
     "matplotlib>=3.4",
+    "geopandas>=0.14",
+    "shapely>=2.0",
+    "scikit-learn>=1.3",
+    "rasterio>=1.3",
     "pytest>=7.0",
     "pytest-cov>=4.0",
 ]

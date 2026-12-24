@@ -17,12 +17,12 @@ import logging
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 import numpy as np
 
-from ..config import SolarConfig, MCDAConfig, FLOATING_LULC_OVERRIDES
-from ..results import SolarAnalysisSummary, HourlyIrradianceData
+from ..config import FLOATING_LULC_OVERRIDES, MCDAConfig, SolarConfig
+from ..results import HourlyIrradianceData, SolarAnalysisSummary
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,9 @@ class SolarPVAnalyzer:
         MCDA configuration.
     transmission_lines : list or None
         Transmission line geometries for distance computation.
+    polygon : shapely geometry or None
+        Only the cells inside it are evaluated (needs shapely). None: the
+        whole bounding box.
     """
 
     def __init__(
@@ -48,11 +51,13 @@ class SolarPVAnalyzer:
         solar_config: SolarConfig | None = None,
         mcda_config: MCDAConfig | None = None,
         transmission_lines: list | None = None,
+        polygon: Any = None,
     ):
         self.south, self.west, self.north, self.east = bounds
         self.solar_config = solar_config or SolarConfig()
         self.mcda_config = mcda_config or MCDAConfig()
         self.transmission_lines = transmission_lines or []
+        self.polygon = polygon
         self._cancelled = False
         self._hourly_data: dict = {}
 
@@ -62,9 +67,9 @@ class SolarPVAnalyzer:
 
     def run(
         self,
-        on_progress: Optional[Callable[[int, str], None]] = None,
-        on_finished: Optional[Callable[[SolarAnalysisSummary], None]] = None,
-        on_error: Optional[Callable[[str], None]] = None,
+        on_progress: Callable[[int, str], None] | None = None,
+        on_finished: Callable[[SolarAnalysisSummary], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> SolarAnalysisSummary:
         """Run analysis synchronously. Returns result directly."""
         try:
@@ -80,9 +85,9 @@ class SolarPVAnalyzer:
 
     def run_async(
         self,
-        on_progress: Optional[Callable[[int, str], None]] = None,
-        on_finished: Optional[Callable[[SolarAnalysisSummary], None]] = None,
-        on_error: Optional[Callable[[str], None]] = None,
+        on_progress: Callable[[int, str], None] | None = None,
+        on_finished: Callable[[SolarAnalysisSummary], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> threading.Thread:
         """Run analysis in a background thread. Returns thread handle."""
         t = threading.Thread(
@@ -104,7 +109,7 @@ class SolarPVAnalyzer:
                 on_error(str(exc))
 
     def _analyze(
-        self, on_progress: Optional[Callable] = None,
+        self, on_progress: Callable | None = None,
     ) -> SolarAnalysisSummary:
         cfg = self.solar_config
         mcda = self.mcda_config
@@ -115,23 +120,9 @@ class SolarPVAnalyzer:
 
         # -- Phase 1: Solar capacity factors --
         _progress(2, "Computing solar PV capacity factors...")
-        mean_cf, ghi_annual, cf_lats, cf_lons = self._compute_capacity_factors(_progress)
+        grid_points = self._compute_capacity_factors(_progress)
         if self._cancelled:
             return self._empty_summary()
-
-        # Build evaluation grid
-        grid_points: list[dict] = []
-        for i, lat in enumerate(cf_lats):
-            for j, lon in enumerate(cf_lons):
-                cf_val = float(mean_cf[i, j]) if mean_cf.size > 0 else 0.0
-                ghi_val = float(ghi_annual[i, j]) if ghi_annual is not None and ghi_annual.size > 0 else 0.0
-                if not np.isnan(cf_val):
-                    grid_points.append({
-                        "lat": float(lat),
-                        "lon": float(lon),
-                        "capacity_factor": cf_val,
-                        "ghi_kwh_m2": ghi_val,
-                    })
 
         if not grid_points:
             _progress(100, "No valid grid points in domain")
@@ -258,6 +249,7 @@ class SolarPVAnalyzer:
             mcda_score_max=float(feasible_mcda.max()) if len(feasible_mcda) > 0 else 0,
             total_capacity_mw=total_cap,
             computed_weights=computed_weights,
+            results_gdf=self._results_table(grid_points),
             hourly_data=self._hourly_data if self._hourly_data else None,
         )
 
@@ -265,163 +257,82 @@ class SolarPVAnalyzer:
     # Phase 1: Solar PV capacity factors
     # ------------------------------------------------------------------
 
-    def _compute_capacity_factors(self, _progress):
-        src = self.solar_config.data_source
-        if src == "era5_atlite":
-            return self._compute_cf_atlite(_progress)
-        elif src == "nasa_power":
-            return self._compute_cf_nasa_power(_progress)
-        else:
-            return self._compute_cf_open_meteo(_progress)
+    def _cells(self) -> list[tuple[float, float]]:
+        """``(lat, lon)`` of the cells to evaluate: those of the bounding box,
+        inside the polygon if there is one."""
+        from ..analysis.grid import build_evaluation_grid
 
-    def _compute_cf_atlite(self, _progress):
-        from ..data.era5 import compute_cf_atlite as _era5
-        cfg = self.solar_config
-        return _era5(
+        lats, lons = build_evaluation_grid(
             self.south, self.west, self.north, self.east,
-            cfg.year, cfg.module_efficiency, cfg.orientation,
-            cfg.tilt, cfg.azimuth, cfg.tracking, _progress,
-        )
+            self.solar_config.grid_resolution)
+        cells = [(float(lat), float(lon)) for lat in lats for lon in lons]
+        if self.polygon is None:
+            return cells
+        from shapely import contains_xy
+        return [c for c in cells if contains_xy(self.polygon, c[1], c[0])]
 
-    def _compute_cf_open_meteo(self, _progress):
-        from ..data.open_meteo import fetch_open_meteo_solar
-        from ..analysis.grid import build_evaluation_grid
-
-        cfg = self.solar_config
-        _progress(5, "Fetching solar data from Open-Meteo (ERA5)...")
-
-        lats, lons = build_evaluation_grid(
-            self.south, self.west, self.north, self.east, cfg.grid_resolution,
-        )
-        n_lat, n_lon = len(lats), len(lons)
-        mean_cf = np.full((n_lat, n_lon), np.nan)
-        ghi_annual = np.full((n_lat, n_lon), np.nan)
-
-        tasks = [(lat, lon) for lat in lats for lon in lons]
-        total_pts = len(tasks)
-
-        def _fetch_one(coords):
-            la, lo = coords
-            result = fetch_open_meteo_solar(la, lo, cfg.year)
-            if result is None:
-                return la, lo, np.nan, np.nan, None
-            ghi_w, temp_c, timestamps = result
-            cf = _solar_cf_from_irradiance(
-                ghi_w, temp_c, cfg.module_efficiency,
-                cfg.module_gamma_pmax, cfg.module_t_noct,
-            )
-            ghi_ann = float(np.nansum(ghi_w)) / 1000.0
-            return la, lo, cf, ghi_ann, (ghi_w, temp_c, timestamps)
-
-        n_workers = min(cfg.effective_workers, total_pts)
-        done = 0
-
-        with ThreadPoolExecutor(max_workers=max(1, n_workers)) as pool:
-            futures = [pool.submit(_fetch_one, t) for t in tasks]
-            for future in as_completed(futures):
-                if self._cancelled:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    return mean_cf, ghi_annual, lats, lons
-
-                la, lo, cf, ghi_ann, raw = future.result()
-                i = int(np.searchsorted(lats, la))
-                j = int(np.searchsorted(lons, lo))
-                if i < n_lat and j < n_lon:
-                    mean_cf[i, j] = cf
-                    ghi_annual[i, j] = ghi_ann
-                if raw is not None:
-                    ghi_w, temp_c, timestamps = raw
-                    self._hourly_data[(float(la), float(lo))] = HourlyIrradianceData(
-                        timestamps=timestamps, ghi=ghi_w, temperature=temp_c,
-                    )
-
-                done += 1
-                if done % max(1, total_pts // 20) == 0:
-                    pct = 5 + int(25 * done / total_pts)
-                    _progress(pct, f"Open-Meteo: {done}/{total_pts} points...")
-
-        _progress(30, f"Open-Meteo: fetched {total_pts} grid points")
-        return mean_cf, ghi_annual, lats, lons
-
-    def _compute_cf_nasa_power(self, _progress):
-        from ..data.nasa_power import fetch_nasa_power_solar
-        from ..analysis.grid import build_evaluation_grid
+    def _compute_capacity_factors(self, _progress) -> list[dict]:
+        """One dict per cell with weather data: ``lat``, ``lon``, its mean
+        ``capacity_factor`` and the yearly ``ghi_kwh_m2``."""
+        from ..core.panel import check_tracking, panel_cf
+        from ..data.sources import check_source, fetch_solar
 
         cfg = self.solar_config
-        _progress(5, "Fetching solar data from NASA POWER (MERRA-2)...")
+        source = check_source(cfg.data_source)
+        check_tracking(cfg.tracking)
+        panel = cfg.panel
+        cells = self._cells()
+        if not cells:
+            return []
 
-        lats, lons = build_evaluation_grid(
-            self.south, self.west, self.north, self.east, cfg.grid_resolution,
-        )
-        n_lat, n_lon = len(lats), len(lons)
-        mean_cf = np.full((n_lat, n_lon), np.nan)
-        ghi_annual = np.full((n_lat, n_lon), np.nan)
+        _progress(5, f"Fetching solar data ({source})...")
+        if source == "era5_atlite":
+            from ..data.era5 import download_era5
+            download_era5(cells, cfg.year)
 
-        tasks = [(lat, lon) for lat in lats for lon in lons]
-        total_pts = len(tasks)
+        def _one(cell):
+            weather = fetch_solar(*cell, cfg.year, source)
+            if weather is None:
+                return cell, None, None
+            ghi, temperature, stamps = weather
+            cf = panel_cf(ghi, temperature, *cell, cfg.year, source,
+                          stamps=stamps, **panel)
+            return cell, float(cf.mean()), weather
 
-        def _fetch_one(coords):
-            la, lo = coords
-            result = fetch_nasa_power_solar(la, lo, cfg.year)
-            if result is None:
-                return la, lo, np.nan, np.nan, None
-            ghi_w, temp_c, timestamps = result
-            cf = _solar_cf_from_irradiance(
-                ghi_w, temp_c, cfg.module_efficiency,
-                cfg.module_gamma_pmax, cfg.module_t_noct,
-            )
-            ghi_ann = float(np.nansum(ghi_w)) / 1000.0
-            return la, lo, cf, ghi_ann, (ghi_w, temp_c, timestamps)
-
-        n_workers = min(cfg.effective_workers, total_pts)
-        done = 0
-
-        with ThreadPoolExecutor(max_workers=max(1, n_workers)) as pool:
-            futures = [pool.submit(_fetch_one, t) for t in tasks]
-            for future in as_completed(futures):
+        points: dict[tuple[float, float], dict] = {}
+        with ThreadPoolExecutor(max_workers=min(cfg.effective_workers, len(cells))) as pool:
+            futures = [pool.submit(_one, c) for c in cells]
+            for done, future in enumerate(as_completed(futures), start=1):
                 if self._cancelled:
                     pool.shutdown(wait=False, cancel_futures=True)
-                    return mean_cf, ghi_annual, lats, lons
+                    return []
+                cell, cf, weather = future.result()
+                if weather is not None:
+                    ghi, temperature, stamps = weather
+                    points[cell] = {
+                        "lat": cell[0], "lon": cell[1], "capacity_factor": cf,
+                        "ghi_kwh_m2": float(np.nansum(ghi)) / 1000.0}
+                    self._hourly_data[cell] = HourlyIrradianceData(
+                        timestamps=stamps, ghi=ghi, temperature=temperature)
+                if done % max(1, len(cells) // 20) == 0:
+                    _progress(5 + int(25 * done / len(cells)),
+                              f"{source}: {done}/{len(cells)} points...")
+        return [points[c] for c in cells if c in points]
 
-                la, lo, cf, ghi_ann, raw = future.result()
-                i = int(np.searchsorted(lats, la))
-                j = int(np.searchsorted(lons, lo))
-                if i < n_lat and j < n_lon:
-                    mean_cf[i, j] = cf
-                    ghi_annual[i, j] = ghi_ann
-                if raw is not None:
-                    ghi_w, temp_c, timestamps = raw
-                    self._hourly_data[(float(la), float(lo))] = HourlyIrradianceData(
-                        timestamps=timestamps, ghi=ghi_w, temperature=temp_c,
-                    )
-
-                done += 1
-                if done % max(1, total_pts // 20) == 0:
-                    pct = 5 + int(25 * done / total_pts)
-                    _progress(pct, f"NASA POWER: {done}/{total_pts} points...")
-
-        _progress(30, f"NASA POWER: fetched {total_pts} grid points")
-        return mean_cf, ghi_annual, lats, lons
+    @staticmethod
+    def _results_table(points: list[dict]):
+        """The cells as a GeoDataFrame, or None without geopandas."""
+        try:
+            import geopandas as gpd
+        except ImportError:
+            logger.warning("No table of results per cell: it needs geopandas "
+                           "(pip install solarex[regional]).")
+            return None
+        return gpd.GeoDataFrame(
+            points, crs="EPSG:4326",
+            geometry=gpd.points_from_xy([p["lon"] for p in points],
+                                        [p["lat"] for p in points]))
 
     @staticmethod
     def _empty_summary() -> SolarAnalysisSummary:
         return SolarAnalysisSummary()
-
-
-def _solar_cf_from_irradiance(
-    ghi_w,
-    temp_c,
-    efficiency: float,
-    gamma_pmax: float,
-    t_noct: float,
-) -> float:
-    """Compute mean PV capacity factor from hourly GHI and temperature."""
-    ghi = np.asarray(ghi_w, dtype=float)
-    temp = np.asarray(temp_c, dtype=float)
-
-    t_cell = temp + (t_noct - 20.0) / 800.0 * ghi
-    temp_factor = 1.0 + (gamma_pmax / 100.0) * (t_cell - 25.0)
-    temp_factor = np.clip(temp_factor, 0.0, 1.5)
-
-    cf = float(np.nanmean((ghi / 1000.0) * temp_factor))
-    return max(0.0, min(cf, 1.0))
